@@ -1,0 +1,33 @@
+{
+  "name": "t3os (Daytona)",
+  "build": {
+    "dockerfile": "../Dockerfile",
+    "context": ".."
+  },
+  "remoteUser": "user",
+  "containerEnv": {
+    "T3OS_DAYTONA": "1",
+    "T3OS_PERSIST_DIR": "/persist",
+    "PLAYWRIGHT_BROWSERS_PATH": "/opt/ms-playwright"
+  },
+  "postStartCommand": "/usr/local/bin/t3os-daytona-init --ensure",
+  "forwardPorts": [6080, 6011, 6012, 3773],
+  "portsAttributes": {
+    "6080": {
+      "label": "t3os Main Desktop (:99 noVNC)",
+      "onAutoForward": "notify"
+    },
+    "6011": {
+      "label": "t3os Agent Space 1 (:101 noVNC)",
+      "onAutoForward": "silent"
+    },
+    "6012": {
+      "label": "t3os Agent Space 2 (:102 noVNC)",
+      "onAutoForward": "silent"
+    },
+    "3773": {
+      "label": "T3 Code Server",
+      "onAutoForward": "silent"
+    }
+  }
+}

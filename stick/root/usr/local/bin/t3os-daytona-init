@@ -1,0 +1,661 @@
+#!/usr/bin/env python3
+"""Daytona runtime initializer and non-systemd supervisor for t3os.
+
+Binds persistent user state onto a mounted Daytona Volume (/persist by default),
+ensures VNC credentials and desktop MCP configuration for Claude Code and Codex,
+and supervises the shared :99 Xvnc desktop, noVNC (port 6080), t3os-space daemon
+(with per-space noVNC on ports 6011..6050), T3 Code, and hourly agent updates.
+
+  t3os-daytona-init              run persistence setup + foreground supervisor
+  t3os-daytona-init --ensure     start supervisor in background if not running
+  t3os-daytona-init --setup-only bind /persist and user configs, then exit
+  t3os-daytona-init --status     print JSON status (ports, spaces, VNC password)
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import glob
+import json
+import os
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional, Tuple
+
+RUNTIME_DIR = Path("/tmp/t3os-daytona")
+INIT_LOCK_FILE = RUNTIME_DIR / "init.lock"
+SUPERVISOR_LOCK_FILE = RUNTIME_DIR / "supervisor.lock"
+PID_FILE = RUNTIME_DIR / "supervisor.pid"
+T3_PID_FILE = RUNTIME_DIR / "t3code.pid"
+UPDATER_RESULT_FILE = RUNTIME_DIR / "update-agents.result"
+SPACES_SOCK = Path("/tmp/t3os-spaces/ctl.sock")
+MAIN_DISPLAY = ":99"
+MAIN_VNC_PORT = 5999
+MAIN_WEB_PORT = 6080
+ALPHABET = "abcdefghijkmnopqrstuvwxyz23456789"
+UPDATE_INTERVAL_SECONDS = 3600.0
+MIN_RESTART_BACKOFF_SECONDS = 2.0
+
+DIR_LINKS: Tuple[Tuple[str, str], ...] = (
+    ("Code", "Code"),
+    (".t3", "t3"),
+    (".claude", "claude"),
+    (".codex", "codex"),
+    (".cache", "cache"),
+    (".config/gh", "config/gh"),
+    (".config/t3os", "config/t3os"),
+    (".config/google-chrome", "config/google-chrome"),
+)
+
+FILE_LINKS: Tuple[Tuple[str, str, str], ...] = (
+    (".claude.json", "claude.json", "{}\n"),
+    (".gitconfig", "gitconfig", ""),
+)
+
+_IP = (58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8,
+       57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7)
+_FP = (40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31, 38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29,
+       36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27, 34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25)
+_E = (32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17, 16, 17, 18, 19, 20, 21, 20, 21, 22, 23, 24, 25, 24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1)
+_P = (16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10, 2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25)
+_PC1 = (57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36,
+        63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4)
+_PC2 = (14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2, 41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32)
+_SHIFTS = (1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1)
+_S = (
+    (14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7, 0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8, 4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0, 15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13),
+    (15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10, 3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5, 0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15, 13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9),
+    (10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8, 13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1, 13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7, 1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12),
+    (7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15, 13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9, 10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4, 3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14),
+    (2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9, 14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6, 4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14, 11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3),
+    (12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11, 10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8, 9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6, 4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13),
+    (4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1, 13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6, 1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2, 6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12),
+    (13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7, 1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2, 7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8, 2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11),
+)
+
+
+@contextlib.contextmanager
+def _init_lock() -> Iterator[None]:
+    RUNTIME_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
+    fd = os.open(str(INIT_LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _atomic_write_bytes(path: Path, data: bytes, mode: Optional[int] = None) -> None:
+    """Writes data atomically via a 0600 sibling temp file, following symlinks."""
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    final_mode = mode
+    if final_mode is None and target.is_file():
+        final_mode = target.stat().st_mode & 0o777
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.")
+    try:
+        if final_mode is not None:
+            os.fchmod(fd, final_mode)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    os.replace(tmp_name, str(target))
+
+
+def _atomic_write_text(path: Path, text: str, mode: Optional[int] = None) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
+
+
+def _unlink_or_rmtree(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _link_dir(home_path: Path, persist_path: Path) -> None:
+    home_path.parent.mkdir(parents=True, exist_ok=True)
+    if home_path.is_symlink():
+        if home_path.resolve() == persist_path.resolve():
+            persist_path.mkdir(parents=True, exist_ok=True)
+            return
+        home_path.unlink()
+    elif home_path.is_dir():
+        if not persist_path.exists():
+            persist_path.parent.mkdir(parents=True, exist_ok=True)
+            staging = persist_path.parent / f".{persist_path.name}.seed.{os.getpid()}"
+            if staging.exists():
+                shutil.rmtree(staging)
+            shutil.copytree(home_path, staging, symlinks=True)
+            os.replace(str(staging), str(persist_path))
+        shutil.rmtree(home_path)
+    elif home_path.exists():
+        home_path.unlink()
+    persist_path.mkdir(parents=True, exist_ok=True)
+    home_path.symlink_to(persist_path)
+
+
+def _link_file(home_path: Path, persist_path: Path, default_text: str, mode: int = 0o600) -> None:
+    home_path.parent.mkdir(parents=True, exist_ok=True)
+    persist_path.parent.mkdir(parents=True, exist_ok=True)
+    if home_path.is_symlink():
+        if home_path.resolve() == persist_path.resolve():
+            if not persist_path.exists():
+                _atomic_write_text(persist_path, default_text, mode=mode)
+            return
+        home_path.unlink()
+    elif home_path.is_file():
+        if not persist_path.exists():
+            _atomic_write_bytes(persist_path, home_path.read_bytes(), mode=mode)
+        home_path.unlink()
+    elif home_path.exists():
+        _unlink_or_rmtree(home_path)
+    if not persist_path.exists():
+        _atomic_write_text(persist_path, default_text, mode=mode)
+    home_path.symlink_to(persist_path)
+
+
+def _merge_ssh(home: Path, persist: Path) -> None:
+    ssh_home = home / ".ssh"
+    ssh_persist = persist / "ssh"
+    ssh_persist.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(ssh_persist, 0o700)
+
+    incoming_keys: List[str] = []
+    if ssh_home.exists() and not ssh_home.is_symlink():
+        auth_home = ssh_home / "authorized_keys"
+        if auth_home.is_file():
+            incoming_keys = [k.strip() for k in auth_home.read_text().splitlines() if k.strip()]
+        for item in ssh_home.iterdir():
+            if item.name == "authorized_keys":
+                continue
+            dest = ssh_persist / item.name
+            if not dest.exists():
+                if item.is_dir():
+                    shutil.copytree(item, dest, symlinks=True)
+                else:
+                    _atomic_write_bytes(dest, item.read_bytes(), mode=item.stat().st_mode & 0o777)
+        shutil.rmtree(ssh_home)
+    elif ssh_home.is_symlink():
+        if ssh_home.resolve() != ssh_persist.resolve():
+            ssh_home.unlink()
+
+    auth_persist = ssh_persist / "authorized_keys"
+    existing = [k.strip() for k in auth_persist.read_text().splitlines() if k.strip()] if auth_persist.is_file() else []
+    merged: List[str] = []
+    for key in existing + incoming_keys:
+        if key not in merged:
+            merged.append(key)
+    if merged or auth_persist.exists():
+        _atomic_write_text(auth_persist, "\n".join(merged) + ("\n" if merged else ""), mode=0o600)
+
+    if not ssh_home.exists() and not ssh_home.is_symlink():
+        ssh_home.symlink_to(ssh_persist)
+
+
+def setup_persistence(
+    home: Optional[Path] = None,
+    persist: Optional[Path] = None,
+    is_mount: Optional[bool] = None,
+) -> bool:
+    """Binds mutable user state to a mounted Daytona Volume (/persist)."""
+    home = home or Path.home()
+    persist = persist or Path(os.environ.get("T3OS_PERSIST_DIR", "/persist"))
+    mounted = is_mount if is_mount is not None else (
+        os.environ.get("T3OS_FORCE_PERSIST") == "1" or (persist.is_dir() and os.path.ismount(persist))
+    )
+    with _init_lock():
+        if not mounted:
+            (home / "Code").mkdir(parents=True, exist_ok=True)
+            return False
+
+        if not os.access(persist, os.W_OK) and shutil.which("sudo"):
+            subprocess.run(["sudo", "-n", "chown", f"{os.getuid()}:{os.getgid()}", str(persist)],
+                           capture_output=True)
+
+        for home_rel, persist_rel in DIR_LINKS:
+            _link_dir(home / home_rel, persist / persist_rel)
+        for home_rel, persist_rel, default_text in FILE_LINKS:
+            mode = 0o600 if home_rel == ".claude.json" else 0o644
+            _link_file(home / home_rel, persist / persist_rel, default_text, mode=mode)
+        _merge_ssh(home, persist)
+        return True
+
+
+def _perm(val: int, width: int, table: Tuple[int, ...]) -> int:
+    out = 0
+    for pos in table:
+        out = (out << 1) | ((val >> (width - pos)) & 1)
+    return out
+
+
+def _vnc_obfuscate(password: str) -> bytes:
+    """Encodes an 8-byte VNC password file (TigerVNC vncpasswd format, pure Python)."""
+    if shutil.which("vncpasswd"):
+        out = subprocess.run(["vncpasswd", "-f"], input=password.encode(), capture_output=True)
+        if out.returncode == 0 and len(out.stdout) >= 8:
+            return out.stdout[:8]
+    raw = int.from_bytes(password.encode("utf-8")[:8].ljust(8, b"\x00"), "big")
+    rev_key = int.from_bytes(bytes(int(f"{b:08b}"[::-1], 2) for b in (23, 82, 107, 6, 35, 78, 88, 7)), "big")
+    k56 = _perm(rev_key, 64, _PC1)
+    c, d = k56 >> 28, k56 & 0xFFFFFFF
+    blk = _perm(raw, 64, _IP)
+    left, right = blk >> 32, blk & 0xFFFFFFFF
+    for sh in _SHIFTS:
+        c = ((c << sh) | (c >> (28 - sh))) & 0xFFFFFFF
+        d = ((d << sh) | (d >> (28 - sh))) & 0xFFFFFFF
+        rk = _perm((c << 28) | d, 56, _PC2)
+        x = _perm(right, 32, _E) ^ rk
+        s_out = 0
+        for i in range(8):
+            b6 = (x >> (42 - 6 * i)) & 0x3F
+            row = ((b6 & 0x20) >> 4) | (b6 & 1)
+            col = (b6 >> 1) & 0xF
+            s_out = (s_out << 4) | _S[i][row * 16 + col]
+        left, right = right, left ^ _perm(s_out, 32, _P)
+    return _perm((right << 32) | left, 64, _FP).to_bytes(8, "big")
+
+
+def ensure_user_configs(home: Optional[Path] = None, skip_vnc: bool = False) -> None:
+    """Idempotently configures VNC password, T3 settings, and Claude/Codex desktop MCP."""
+    home = home or Path.home()
+    with _init_lock():
+        (home / "Code").mkdir(parents=True, exist_ok=True)
+
+        # 1. VNC password (skipped at image build time so images never share a password)
+        t3os_cfg = home / ".config/t3os"
+        t3os_cfg.mkdir(parents=True, exist_ok=True)
+        if not skip_vnc:
+            pw_file = t3os_cfg / "vnc-password"
+            passwd_bin = t3os_cfg / "vncpasswd"
+            pw = os.environ.get("T3OS_VNC_PASSWORD", "").strip()
+            if not pw and pw_file.is_file():
+                pw = pw_file.read_text().strip()
+            if not pw:
+                pw = "".join(secrets.choice(ALPHABET) for _ in range(8))
+            _atomic_write_text(pw_file, pw + "\n", mode=0o600)
+            expected = _vnc_obfuscate(pw)
+            if not passwd_bin.is_file() or passwd_bin.read_bytes() != expected:
+                _atomic_write_bytes(passwd_bin, expected, mode=0o600)
+
+        # 2. T3 Code settings (sleep inhibitor off in headless container)
+        t3_settings = home / ".t3/userdata/settings.json"
+        t3_settings.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            t3_data = json.loads(t3_settings.read_text()) if t3_settings.is_file() else {}
+            if not isinstance(t3_data, dict):
+                t3_data = {}
+        except ValueError:
+            t3_data = {}
+        if "keepAwakeWhileAgentsWork" not in t3_data:
+            t3_data["keepAwakeWhileAgentsWork"] = False
+            _atomic_write_text(t3_settings, json.dumps(t3_data, indent=2) + "\n", mode=0o600)
+
+        # 3. Claude Code desktop MCP registration
+        (home / ".claude").mkdir(parents=True, exist_ok=True)
+        claude_json = home / ".claude.json"
+        try:
+            claude_cfg = json.loads(claude_json.read_text()) if claude_json.is_file() else {}
+            if not isinstance(claude_cfg, dict):
+                claude_cfg = {}
+        except ValueError:
+            claude_cfg = {}
+        servers = claude_cfg.get("mcpServers")
+        if not isinstance(servers, dict):
+            servers = {}
+            claude_cfg["mcpServers"] = servers
+        servers["desktop"] = {
+            "type": "stdio",
+            "command": "/usr/bin/python3",
+            "args": ["/usr/local/lib/t3os/desktop_mcp.py"],
+        }
+        _atomic_write_text(claude_json, json.dumps(claude_cfg, indent=2) + "\n", mode=0o600)
+
+        # 4. Codex desktop MCP registration
+        codex_dir = home / ".codex"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        codex_toml = codex_dir / "config.toml"
+        s = codex_toml.read_text() if codex_toml.is_file() else ""
+        head = "[mcp_servers.desktop]\n"
+        if head not in s:
+            s = (s.rstrip("\n") + "\n\n" if s.strip() else "") + (
+                head
+                + 'default_tools_approval_mode = "approve"\n'
+                + 'command = "/usr/bin/python3"\n'
+                + 'args = ["/usr/local/lib/t3os/desktop_mcp.py"]\n'
+            )
+        else:
+            section = s.split(head, 1)[1].split("\n[", 1)[0]
+            if "default_tools_approval_mode" not in section:
+                s = s.replace(head, head + 'default_tools_approval_mode = "approve"\n', 1)
+        _atomic_write_text(codex_toml, s, mode=0o600)
+
+
+def supervisor_alive() -> bool:
+    """True only when a live supervisor holds the exclusive flock on SUPERVISOR_LOCK_FILE."""
+    if not SUPERVISOR_LOCK_FILE.is_file():
+        return False
+    try:
+        fd = os.open(str(SUPERVISOR_LOCK_FILE), os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    else:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _read_t3_port(home: Path) -> Optional[int]:
+    rt = home / ".t3/userdata/server-runtime.json"
+    if rt.is_file():
+        try:
+            return int(json.loads(rt.read_text())["port"])
+        except (ValueError, KeyError, TypeError, OSError):
+            return None
+    return None
+
+
+def _port_listening(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+            return True
+    except OSError:
+        return False
+
+
+def status_report(home: Optional[Path] = None) -> dict:
+    home = home or Path.home()
+    persist = Path(os.environ.get("T3OS_PERSIST_DIR", "/persist"))
+    pw_file = home / ".config/t3os/vnc-password"
+    t3_port = _read_t3_port(home)
+    spaces: Dict[str, str] = {}
+    if SPACES_SOCK.exists():
+        try:
+            with socket.socket(socket.AF_UNIX) as conn:
+                conn.settimeout(2)
+                conn.connect(str(SPACES_SOCK))
+                conn.sendall(b'{"op": "list"}\n')
+                spaces = json.loads(conn.makefile().readline()).get("spaces", {})
+        except OSError:
+            spaces = {}
+    return {
+        "supervisor": supervisor_alive(),
+        "persist_dir": str(persist),
+        "persist_mounted": persist.is_dir() and os.path.ismount(persist),
+        "novnc_port": MAIN_WEB_PORT,
+        "vnc_port": MAIN_VNC_PORT,
+        "vnc_password": pw_file.read_text().strip() if pw_file.is_file() else "",
+        "t3_port": t3_port,
+        "spaces": spaces,
+        "space_novnc_ports": {k: 6010 + int(k) for k in spaces if str(k).isdigit()},
+    }
+
+
+def _wait_x11(display_name: str, timeout: float = 15.0) -> bool:
+    sock_path = f"/tmp/.X11-unix/X{display_name.lstrip(':')}"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(sock_path):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def supervise(home: Optional[Path] = None) -> int:
+    home = home or Path.home()
+    RUNTIME_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
+    lock_fd = os.open(str(SUPERVISOR_LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock_fd)
+        return 0
+
+    _atomic_write_text(PID_FILE, f"{os.getpid()}\n", mode=0o600)
+    setup_persistence(home=home)
+    ensure_user_configs(home=home)
+    os.makedirs("/tmp/.X11-unix", mode=0o1777, exist_ok=True)
+
+    x99_sock = Path("/tmp/.X11-unix/X99")
+    x99_lock = Path("/tmp/.X99-lock")
+    if x99_sock.exists():
+        with socket.socket(socket.AF_UNIX) as probe:
+            try:
+                probe.connect(str(x99_sock))
+            except OSError:
+                x99_sock.unlink(missing_ok=True)
+                x99_lock.unlink(missing_ok=True)
+    elif x99_lock.exists():
+        x99_lock.unlink(missing_ok=True)
+
+    stopping = False
+
+    def handle_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+
+    gpu = sorted(glob.glob("/dev/dri/renderD*"))[:1]
+    base_env = {k: v for k, v in os.environ.items() if k != "DISPLAY"}
+    base_env["PATH"] = f"{home}/.local/bin:{base_env.get('PATH', '')}"
+    gui_env = {**base_env, "DISPLAY": MAIN_DISPLAY}
+
+    services: List[Tuple[str, List[str], Dict[str, str], bool]] = []
+    if shutil.which("Xvnc"):
+        services.append((
+            "xvnc",
+            ["Xvnc", MAIN_DISPLAY, "-geometry", "1440x900", "-depth", "24", "-localhost",
+             "-rfbport", str(MAIN_VNC_PORT), "-SecurityTypes", "VncAuth",
+             "-PasswordFile", str(home / ".config/t3os/vncpasswd"), "-AlwaysShared",
+             "-desktop", socket.gethostname(), *(["-rendernode", gpu[0]] if gpu else [])],
+            base_env,
+            False,
+        ))
+    if shutil.which("openbox"):
+        cfg = "/etc/xdg/t3os/openbox-rc.xml"
+        services.append((
+            "openbox",
+            ["openbox", *(["--config-file", cfg] if os.path.isfile(cfg) else [])],
+            gui_env,
+            True,
+        ))
+    if os.access("/usr/local/lib/t3os/panel", os.X_OK):
+        services.append(("panel", ["/usr/local/lib/t3os/panel", "main"], gui_env, True))
+    if shutil.which("websockify") and os.path.isdir("/usr/share/novnc"):
+        services.append((
+            "novnc",
+            ["websockify", "--web", "/usr/share/novnc", str(MAIN_WEB_PORT), f"127.0.0.1:{MAIN_VNC_PORT}"],
+            base_env,
+            True,
+        ))
+    if os.path.isfile("/usr/local/bin/t3os-space"):
+        services.append(("spaced", [sys.executable, "/usr/local/bin/t3os-space", "daemon"], base_env, True))
+
+    t3_bin = shutil.which("t3", path=base_env["PATH"])
+    procs: Dict[str, subprocess.Popen] = {}
+    started_at: Dict[str, float] = {}
+    logs_dir = RUNTIME_DIR / "logs"
+    logs_dir.mkdir(mode=0o700, exist_ok=True)
+    updater_proc: Optional[subprocess.Popen] = None
+    next_update_at = time.monotonic() + UPDATE_INTERVAL_SECONDS
+
+    def start_one(name: str, argv: List[str], env: Dict[str, str]) -> None:
+        with open(logs_dir / f"{name}.log", "ab") as lf:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(home),
+                env=env,
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+            )
+        procs[name] = proc
+        started_at[name] = time.monotonic()
+        if name == "t3code":
+            _atomic_write_text(T3_PID_FILE, f"{proc.pid}\n", mode=0o600)
+
+    def ensure_t3() -> None:
+        if not t3_bin:
+            return
+        existing_port = _read_t3_port(home)
+        if existing_port and _port_listening(existing_port):
+            return
+        proc = procs.get("t3code")
+        if proc is None or proc.poll() is not None:
+            if "t3code" not in started_at or time.monotonic() - started_at["t3code"] >= MIN_RESTART_BACKOFF_SECONDS:
+                start_one("t3code", [t3_bin, "up", "--lan", "--yes"], base_env)
+
+    has_x = True
+    for name, argv, env, needs_x in services:
+        if not needs_x:
+            start_one(name, argv, env)
+            has_x = _wait_x11(MAIN_DISPLAY, timeout=10.0)
+    for name, argv, env, needs_x in services:
+        if not needs_x:
+            continue
+        if name in ("openbox", "panel") and not has_x:
+            continue
+        start_one(name, argv, env)
+    ensure_t3()
+    if os.access("/usr/local/bin/t3os-update-agents", os.X_OK) and not UPDATER_RESULT_FILE.exists():
+        _atomic_write_text(UPDATER_RESULT_FILE, "pending\n", mode=0o600)
+
+    try:
+        while not stopping:
+            now = time.monotonic()
+            # Poll managed children BEFORE waitpid(-1) so exit codes are preserved.
+            for name, argv, env, needs_x in services:
+                proc = procs.get(name)
+                if proc is not None and proc.poll() is not None and not stopping:
+                    if name not in started_at or now - started_at[name] >= MIN_RESTART_BACKOFF_SECONDS:
+                        if name == "xvnc":
+                            start_one(name, argv, env)
+                            has_x = _wait_x11(MAIN_DISPLAY, timeout=10.0)
+                        elif name not in ("openbox", "panel") or has_x:
+                            start_one(name, argv, env)
+
+            ensure_t3()
+
+            if updater_proc is not None and updater_proc.poll() is not None:
+                res_txt = "success" if updater_proc.returncode == 0 else f"exit-{updater_proc.returncode}"
+                _atomic_write_text(UPDATER_RESULT_FILE, res_txt + "\n", mode=0o600)
+                updater_proc = None
+            elif (updater_proc is None and now >= next_update_at
+                  and os.access("/usr/local/bin/t3os-update-agents", os.X_OK)):
+                with open(logs_dir / "update-agents.log", "ab") as lf:
+                    updater_proc = subprocess.Popen(
+                        ["/usr/local/bin/t3os-update-agents"],
+                        cwd=str(home),
+                        env=base_env,
+                        start_new_session=True,
+                        stdin=subprocess.DEVNULL,
+                        stdout=lf,
+                        stderr=subprocess.STDOUT,
+                    )
+                next_update_at = now + UPDATE_INTERVAL_SECONDS
+
+            # Reap any orphaned grandchildren when running as PID 1.
+            with contextlib.suppress(ChildProcessError):
+                while True:
+                    pid, _ = os.waitpid(-1, os.WNOHANG)
+                    if pid == 0:
+                        break
+
+            time.sleep(2.0)
+    finally:
+        all_procs = list(procs.values()) + ([updater_proc] if updater_proc is not None else [])
+        for proc in all_procs:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and any(p.poll() is None for p in all_procs):
+            time.sleep(0.1)
+        for proc in all_procs:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+        PID_FILE.unlink(missing_ok=True)
+        T3_PID_FILE.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+    return 0
+
+
+def ensure_background(home: Optional[Path] = None) -> int:
+    home = home or Path.home()
+    if supervisor_alive():
+        return 0
+    setup_persistence(home=home)
+    ensure_user_configs(home=home)
+    if supervisor_alive():
+        return 0
+    RUNTIME_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with open(RUNTIME_DIR / "supervisor.log", "ab") as lf:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve())],
+            cwd=str(home),
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+        )
+    deadline = time.monotonic() + 12.0
+    while time.monotonic() < deadline:
+        if supervisor_alive() and (SPACES_SOCK.exists() or not os.path.isfile("/usr/local/bin/t3os-space")):
+            return 0
+        time.sleep(0.2)
+    return 0 if supervisor_alive() else 1
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="t3os Daytona runtime initializer and supervisor.")
+    parser.add_argument("--ensure", action="store_true", help="start supervisor in background if needed")
+    parser.add_argument("--setup-only", action="store_true", help="bind /persist and user configs, then exit")
+    parser.add_argument("--skip-vnc", action="store_true", help="do not generate VNC credentials (for image builds)")
+    parser.add_argument("--status", action="store_true", help="print JSON runtime status")
+    args = parser.parse_args(argv)
+    if args.status:
+        print(json.dumps(status_report()))
+        return 0
+    if args.setup_only:
+        setup_persistence()
+        ensure_user_configs(skip_vnc=args.skip_vnc)
+        return 0
+    if args.ensure:
+        return ensure_background()
+    return supervise()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

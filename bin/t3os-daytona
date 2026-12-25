@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Provision and manage a persistent t3os sandbox and Volume in Daytona.
+
+Uses the Daytona v2 Python SDK (`pip install "daytona>=2.20.0"` and `DAYTONA_API_KEY`).
+
+  t3os-daytona build    build the reusable `t3os` Daytona Image from Dockerfile
+  t3os-daytona up       create/start a persistent sandbox + Volume and print preview URLs
+  t3os-daytona urls     print fresh signed browser preview URLs (noVNC + T3 Code)
+  t3os-daytona status   print sandbox runtime status (and optional `t3os-doctor`)
+  t3os-daytona stop     stop the sandbox (Volume and sandbox disk stay persisted)
+  t3os-daytona start    start a stopped sandbox and resume all services
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Callable, List, Optional, Tuple
+
+REPO = Path(__file__).resolve().parents[1]
+MAIN_NOVNC_PORT = 6080
+
+
+def load_sdk() -> Tuple[Callable[[], Any], Any]:
+    """Lazily loads the Daytona v2 SDK so help and offline tests need no package."""
+    try:
+        from daytona import Daytona
+        from daytona import v2 as v2_types
+    except ImportError:
+        raise SystemExit(
+            'error: Daytona Python SDK is not installed.\n'
+            'Install it with: pip install "daytona>=2.20.0"\n'
+            'and export DAYTONA_API_KEY=<your-key>.'
+        )
+    return Daytona, v2_types
+
+
+def _find_sandbox(v2: Any, name: str) -> Any:
+    found = v2.find_by_name(name)
+    return found[0] if found else None
+
+
+def _require_sandbox(v2: Any, name: str) -> Any:
+    sb = _find_sandbox(v2, name)
+    if sb is None:
+        raise SystemExit(f"error: no Daytona sandbox named {name!r}. Run: bin/t3os-daytona up --name {name}")
+    return sb
+
+
+def _ensure_started(sb: Any) -> None:
+    state = getattr(sb, "state", None)
+    state_val = state() if callable(state) else state
+    if state_val and str(state_val).lower() != "started":
+        sb.start()
+
+
+def _ensure_init(sb: Any) -> None:
+    res = sb.exec("t3os-daytona-init --ensure")
+    code = getattr(res, "exit_code", 0)
+    if code not in (0, None):
+        err = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or f"exit {code}").strip()
+        raise SystemExit(f"error: t3os-daytona-init --ensure failed: {err}")
+
+
+def _sandbox_status(sb: Any) -> dict:
+    res = sb.exec("t3os-daytona-init --status")
+    out = getattr(res, "stdout", "") or ""
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except ValueError:
+                pass
+    return {}
+
+
+def _signed_url(sb: Any, port: int, expires: int, path: str = "") -> str:
+    link = sb.ports.signed_preview_link(port, expires_in_seconds=expires)
+    base = link.url.rstrip("/")
+    return f"{base}{path}"
+
+
+def _print_urls(sb: Any, status: dict, expires: int = 3600) -> None:
+    sb_id = sb.id() if callable(getattr(sb, "id", None)) else getattr(sb, "id", "")
+    sb_name = sb.name() if callable(getattr(sb, "name", None)) else getattr(sb, "name", "")
+    print(f"Sandbox: {sb_name} ({sb_id})")
+
+    main_url = _signed_url(sb, MAIN_NOVNC_PORT, expires, "/vnc.html?autoconnect=true&resize=scale")
+    print(f"Main Desktop (:99 noVNC): {main_url}")
+    if status.get("vnc_password"):
+        print(f"VNC Password:             {status['vnc_password']}")
+
+    spaces = status.get("spaces") or {}
+    novnc_ports = status.get("space_novnc_ports") or {}
+    for key in sorted(spaces, key=lambda k: int(k) if str(k).isdigit() else 0):
+        if str(key).isdigit():
+            port = int(novnc_ports.get(key) or (6010 + int(key)))
+            url = _signed_url(sb, port, expires, "/vnc.html?autoconnect=true&resize=scale")
+            print(f"Agent Space {key} ({spaces[key]}): {url}")
+
+    t3_port = status.get("t3_port")
+    if isinstance(t3_port, int) and t3_port > 0:
+        print(f"T3 Code Server (:{t3_port}):    {_signed_url(sb, t3_port, expires)}")
+
+    ssh_host = sb.ssh_gateway_host() if callable(getattr(sb, "ssh_gateway_host", None)) else getattr(sb, "ssh_gateway_host", None)
+    ssh_port = sb.ssh_gateway_port() if callable(getattr(sb, "ssh_gateway_port", None)) else getattr(sb, "ssh_gateway_port", None)
+    if ssh_host:
+        port_flag = f" -p {ssh_port}" if ssh_port and ssh_port != 22 else ""
+        print(f"SSH Gateway:              {ssh_host}{port_flag}")
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    daytona_cls, _ = load_sdk()
+    client = daytona_cls()
+    print(f"Building Daytona image {args.image!r} from {args.dockerfile} in {REPO} ...")
+    image = client.v2.images.build_from_context(
+        REPO,
+        dockerfile=args.dockerfile,
+        name=args.image,
+        region=args.region,
+    )
+    img_id = getattr(image, "id", "")
+    if args.follow and hasattr(client.v2.images, "follow_build_logs") and img_id:
+        client.v2.images.follow_build_logs(img_id, on_logs=lambda chunk: sys.stdout.write(str(chunk)))
+    print(f"Built image: {getattr(image, 'name', args.image)} ({img_id})")
+    return 0
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    daytona_cls, v2_types = load_sdk()
+    client = daytona_cls()
+    v2 = client.v2
+
+    sb = _find_sandbox(v2, args.name)
+    if sb is not None:
+        _ensure_started(sb)
+    else:
+        mounts = None
+        if not args.no_volume:
+            vol = v2.volumes.get(args.volume, create=True)
+            vol_id = getattr(vol, "id", None) or args.volume
+            mounts = [v2_types.VolumeMount(volume_id=vol_id, mount_path="/persist")]
+        resources = v2_types.Resources(
+            cpu=args.cpu,
+            memory_mib=args.memory,
+            disk_mib=args.disk,
+        )
+        # Attached volumes forbid pause (409), so timeouts must use "stop".
+        lifecycle = {
+            "timeout_seconds": args.timeout,
+            "on_timeout": "stop",
+            "wake_on_request": True,
+        }
+        if args.idle_timeout > 0:
+            lifecycle["idle_expiry_seconds"] = args.idle_timeout
+            lifecycle["on_idle_timeout"] = "stop"
+        sb = v2.create(
+            args.image,
+            name=args.name,
+            persistent=True,
+            resources=resources,
+            volumes=mounts,
+            lifecycle_policy=lifecycle,
+            region=args.region,
+        )
+
+    _ensure_init(sb)
+    status = _sandbox_status(sb)
+    _print_urls(sb, status, expires=args.expires)
+    return 0
+
+
+def cmd_urls(args: argparse.Namespace) -> int:
+    daytona_cls, _ = load_sdk()
+    client = daytona_cls()
+    sb = _require_sandbox(client.v2, args.name)
+    _ensure_started(sb)
+    status = _sandbox_status(sb)
+    _print_urls(sb, status, expires=args.expires)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    daytona_cls, _ = load_sdk()
+    client = daytona_cls()
+    sb = _require_sandbox(client.v2, args.name)
+    state = sb.state() if callable(getattr(sb, "state", None)) else getattr(sb, "state", "unknown")
+    info = {"name": args.name, "state": str(state)}
+    if str(state).lower() == "started":
+        info.update(_sandbox_status(sb))
+    if "vnc_password" in info and not args.show_secrets:
+        info["vnc_password"] = "[redacted]" if info["vnc_password"] else ""
+    print(json.dumps(info, indent=2))
+    if args.doctor and str(state).lower() == "started":
+        res = sb.exec("t3os-doctor local")
+        sys.stdout.write(getattr(res, "stdout", "") or "")
+        code = getattr(res, "exit_code", 0)
+        if code not in (0, None):
+            return int(code)
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    daytona_cls, _ = load_sdk()
+    client = daytona_cls()
+    sb = _require_sandbox(client.v2, args.name)
+    sb.stop()
+    print(f"Stopped {args.name} (persistent disk and Volume retained).")
+    return 0
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    daytona_cls, _ = load_sdk()
+    client = daytona_cls()
+    sb = _require_sandbox(client.v2, args.name)
+    _ensure_started(sb)
+    _ensure_init(sb)
+    status = _sandbox_status(sb)
+    _print_urls(sb, status, expires=args.expires)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="t3os-daytona", description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_build = sub.add_parser("build", help="build the reusable t3os Daytona Image from Dockerfile")
+    p_build.add_argument("--image", default="t3os", help="Daytona image name (default: t3os)")
+    p_build.add_argument("--dockerfile", default="Dockerfile", help="Dockerfile path relative to repo")
+    p_build.add_argument("--region", default=None, help="optional Daytona region")
+    p_build.add_argument("--follow", action="store_true", help="stream remote image build logs")
+    p_build.set_defaults(func=cmd_build)
+
+    p_up = sub.add_parser("up", help="create or resume a persistent t3os sandbox + Volume")
+    p_up.add_argument("--name", default="t3os", help="sandbox name (default: t3os)")
+    p_up.add_argument("--image", default="t3os", help="built Daytona image name (default: t3os)")
+    p_up.add_argument("--volume", default="t3os-persist", help="Daytona Volume name mounted at /persist")
+    p_up.add_argument("--no-volume", action="store_true", help="rely only on sandbox persistence without /persist")
+    p_up.add_argument("--cpu", type=float, default=4.0, help="CPU cores (default: 4)")
+    p_up.add_argument("--memory", type=int, default=8192, help="RAM in MiB (default: 8192)")
+    p_up.add_argument("--disk", type=int, default=65536, help="root disk in MiB (default: 65536)")
+    p_up.add_argument("--timeout", type=int, default=86400, help="active run timeout in seconds before auto-stop")
+    p_up.add_argument("--idle-timeout", type=int, default=3600, help="idle seconds before auto-stop (0 disables)")
+    p_up.add_argument("--expires", type=int, default=3600, help="signed preview URL lifetime in seconds")
+    p_up.add_argument("--region", default=None, help="optional Daytona region")
+    p_up.set_defaults(func=cmd_up)
+
+    p_urls = sub.add_parser("urls", help="print fresh signed browser preview URLs")
+    p_urls.add_argument("--name", default="t3os", help="sandbox name")
+    p_urls.add_argument("--expires", type=int, default=3600, help="signed preview URL lifetime in seconds")
+    p_urls.set_defaults(func=cmd_urls)
+
+    p_status = sub.add_parser("status", help="print JSON runtime status of the sandbox")
+    p_status.add_argument("--name", default="t3os", help="sandbox name")
+    p_status.add_argument("--doctor", action="store_true", help="also run t3os-doctor inside the sandbox")
+    p_status.add_argument("--show-secrets", action="store_true", help="include plaintext VNC password in JSON")
+    p_status.set_defaults(func=cmd_status)
+
+    p_stop = sub.add_parser("stop", help="stop the persistent sandbox")
+    p_stop.add_argument("--name", default="t3os", help="sandbox name")
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_start = sub.add_parser("start", help="start a stopped sandbox and print preview URLs")
+    p_start.add_argument("--name", default="t3os", help="sandbox name")
+    p_start.add_argument("--expires", type=int, default=3600, help="signed preview URL lifetime in seconds")
+    p_start.set_defaults(func=cmd_start)
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

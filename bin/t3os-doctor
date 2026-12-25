@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import email.utils
+import fcntl
 import json
 import os
 import platform
@@ -65,6 +66,11 @@ LINUX_BUILD = ["strace", "perf"]
 # Commands an agent runs over plain `ssh host 'cmd'` with no login shell.
 PLAIN_TOOLS = ("git", "rg", "tmux", "node", "pnpm", "gh", "python3")
 MANIFEST = Path("/etc/t3os/AGENTS.md")
+DAYTONA_FLAG = Path("/etc/t3os/daytona")
+DAYTONA_LOCK = Path("/tmp/t3os-daytona/supervisor.lock")
+DAYTONA_PID = Path("/tmp/t3os-daytona/supervisor.pid")
+DAYTONA_T3_PID = Path("/tmp/t3os-daytona/t3code.pid")
+DAYTONA_UPDATER_RESULT = Path("/tmp/t3os-daytona/update-agents.result")
 HISTORY = Path("/var/lib/t3os/history.jsonl")
 SPACES_SOCK = "/tmp/t3os-spaces/ctl.sock"
 AGENT_SHELL = "/usr/local/lib/t3os/agent-shell.sh"
@@ -170,12 +176,41 @@ def t3_home(service_env: List[str], home: Path) -> Path:
     return next((Path(var[12:]) for var in service_env if var.startswith("T3CODE_HOME=/")), home / ".t3")
 
 
+def daytona_supervisor_running() -> bool:
+    if DAYTONA_LOCK.is_file():
+        try:
+            fd = os.open(str(DAYTONA_LOCK), os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return False
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+    pid = read(DAYTONA_PID).strip()
+    if not pid.isdigit():
+        return False
+    cmdline = read(f"/proc/{pid}/cmdline").replace("\0", " ")
+    if os.path.isdir("/proc") and "t3os-daytona-init" not in cmdline:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
 class Box:
     """What every check needs to know about the box it runs on."""
 
     def __init__(self) -> None:
         self.system = platform.system()
         self.linux = self.system == "Linux"
+        self.daytona = DAYTONA_FLAG.is_file() or os.environ.get("T3OS_DAYTONA") == "1"
         self.home = Path.home()
         self.user = pwd.getpwuid(os.getuid())
         self.plain = dict(os.environ)  # what sshd gives a non-interactive command
@@ -186,6 +221,8 @@ class Box:
         self.env = json.loads(found[-1]) if found else self.plain  # a login shell's env
         self.path = self.env.get("PATH", "")
         _, pid, _ = run(["systemctl", "--user", "show", "t3code.service", "-p", "MainPID", "--value"], env=self.env)
+        if not pid.strip().isdigit() and self.daytona and DAYTONA_T3_PID.is_file():
+            pid = read(DAYTONA_T3_PID)
         self.t3_env = read(f"/proc/{pid.strip()}/environ").split("\0") if pid.strip().isdigit() else []
         self.t3 = t3_home(self.t3_env, self.home)
         try:
@@ -250,6 +287,8 @@ def boot_unlock(box: Box) -> Result:
 
 @check("boot", "sleep")
 def boot_sleep(box: Box) -> Result:
+    if getattr(box, "daytona", False):
+        return SKIP, "Daytona lifecycle policy manages stop and wake"
     if box.linux:
         targets = ["sleep", "suspend", "hibernate", "hybrid-sleep"]
         states = run(["systemctl", "is-enabled"] + [t + ".target" for t in targets])[1].split()
@@ -338,6 +377,8 @@ def boot_tailscale(box: Box) -> Result:
     try:
         status = json.loads(out)
     except ValueError:
+        if getattr(box, "daytona", False):
+            return SKIP, "Daytona preview URLs and SSH handle access"
         return FAIL, "tailscale not running: " + (last_line(err) or f"exit {rc}")
     if status.get("BackendState") == "NeedsLogin" and not status.get("HaveNodeKey"):
         if Path("/etc/t3os/tailscale-tags").exists():  # the stick had a key
@@ -391,6 +432,8 @@ def sandbox_userns(box: Box) -> Result:
     rc, _, err = run(["unshare", "-Ur", "true"])
     if rc == 0:
         return OK, ""
+    if getattr(box, "daytona", False):
+        return WARN, "no unprivileged user namespaces in container; google-chrome wrapper adds --no-sandbox"
     return FAIL, ("no unprivileged user namespaces: the Chrome, Electron, Playwright, and bwrap "
                   "sandboxes fail: " + (last_line(err) or f"exit {rc}"))
 
@@ -471,6 +514,17 @@ for _tier in TOOL_TIERS:
 def tools_agent_updates(box: Box) -> Result:
     if not MANIFEST.exists():
         return SKIP, "no t3os manifest"
+    if getattr(box, "daytona", False) and not os.path.isdir(f"/run/user/{os.getuid()}/systemd"):
+        if not os.access("/usr/local/bin/t3os-update-agents", os.X_OK):
+            return WARN, "t3os-update-agents is missing"
+        if not daytona_supervisor_running():
+            return WARN, "t3os-daytona-init supervisor is not running"
+        result = read(DAYTONA_UPDATER_RESULT).strip() or "pending"
+        if result == "pending":
+            return OK, "hourly updater scheduled by t3os-daytona-init (first run pending)"
+        if result != "success":
+            return WARN, f"updater result {result}, check /tmp/t3os-daytona/logs/update-agents.log"
+        return OK, "hourly updater supervised by t3os-daytona-init"
     timer = "t3os-update-agents.timer"
     rc, out, _ = run(["systemctl", "--user", "show", timer, "-p", "UnitFileState,ActiveState"],
                      env=box.env)
@@ -667,7 +721,9 @@ def screen_browser(box: Box) -> Result:
     _, revision, exe, full = max(found) if found else (0, 0, system, True)
     what = f"Chromium {revision}" if revision else Path(exe).name
     with tempfile.TemporaryDirectory(prefix="t3os-doctor-") as profile:
-        cmd = [exe] + (["--headless=new"] if full else []) + [
+        no_sandbox = (["--no-sandbox"] if getattr(box, "daytona", False)
+                      and run(["unshare", "-Ur", "true"])[0] != 0 else [])
+        cmd = [exe] + (["--headless=new"] if full else []) + no_sandbox + [
             "--no-first-run", "--disable-background-networking", "--use-mock-keychain",
             "--password-store=basic", "--remote-debugging-pipe", f"--user-data-dir={profile}"]
         error = browser_click(cmd, box.env)
@@ -869,7 +925,8 @@ def jobs_t3_local(box: Box) -> Result:
         state = json.loads(read(box.t3 / "userdata/server-runtime.json"))
         port = int(state["port"])
     except (ValueError, KeyError, TypeError):
-        return FAIL, "no T3 server port recorded. Check t3code.service"
+        hint = "Check /tmp/t3os-daytona/logs/t3code.log" if getattr(box, "daytona", False) else "Check t3code.service"
+        return FAIL, f"no T3 server port recorded. {hint}"
     rc, out, _ = run(["curl", "-q", "--noproxy", "*", "-fsS", "--max-time", "4", "--max-filesize", "1048576",
                       f"http://127.0.0.1:{port}/.well-known/t3/environment"], timeout=5)
     try:
@@ -914,6 +971,10 @@ def jobs_t3_connect_log(box: Box) -> Result:
 
 @check("jobs", "user-services", linux_only=True)
 def jobs_user_services(box: Box) -> Result:
+    if getattr(box, "daytona", False) and not os.path.isdir(f"/run/user/{os.getuid()}/systemd"):
+        if daytona_supervisor_running():
+            return OK, "t3os-daytona-init supervisor active"
+        return FAIL, "t3os-daytona-init supervisor is not running"
     if not Path("/var/lib/systemd/linger", box.user.pw_name).exists():
         return FAIL, "no linger: user services stop when the last session ends"
     state = run(["systemctl", "--user", "is-system-running"], env=box.env)[1].strip()
@@ -955,6 +1016,8 @@ def jobs_orphans(box: Box) -> Result:
 
 @check("jobs", "oom", linux_only=True)
 def jobs_oom(box: Box) -> Result:
+    if getattr(box, "daytona", False) and not box.which("journalctl"):
+        return SKIP, "no systemd journal in Daytona sandbox"
     # `-k` implies the current boot. Keep evidence from before a reboot, too.
     journal = ["journalctl", "-q", "-o", "cat", "--since", "-30d", "_TRANSPORT=kernel"]
     rc, kernel, err = run(journal + ["--grep", "out of memory: killed|blocked for more than"], timeout=20)

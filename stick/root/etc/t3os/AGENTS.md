@@ -5,8 +5,9 @@
 - Shells start headless. For headless tests, you do not need a screen. Use `env -u DISPLAY <command>` if a display was inherited.
 - For a visible app, call `screen_info` and wait for the reply. Check `echo "$DISPLAY"` in the next shell. If it differs, prefix the app command with the returned `DISPLAY=:N`. The shared viewer on `:99` is separate.
 - People can watch your screen and take control of it.
-- At the login page of a website, ask your user to sign in on your screen, not in chat. Give them the address from `screen_info`. The VNC password is in `~/.config/t3os/vnc-password` on the computer that they used for the setup. The login is gone when your session ends.
-- Browser and Electron sandboxes work. Do not add `--no-sandbox`.
+- At the login page of a website, ask your user to sign in on your screen, not in chat. Give them the address from `screen_info` (on Daytona, each private screen also serves browser noVNC on port `6010 + N` and the main desktop on port `6080` via Daytona Preview URLs, with the VNC password in `~/.config/t3os/vnc-password`). The login is gone when your session ends, unless opened on `:99` with `/persist` mounted.
+- On Daytona (`/etc/t3os/daytona`), `~/Code`, `~/.t3`, `~/.claude`, `~/.codex`, `~/.config/gh`, `~/.config/google-chrome`, and `~/.cache` persist on `/persist` across stops and image rebuilds, and `t3os-daytona-init` supervises services instead of `systemd`.
+- Browser and Electron sandboxes work on bare metal and VM sandboxes. Do not add `--no-sandbox` unless `unshare -Ur true` fails in a container (on Daytona, the `google-chrome` wrapper detects this automatically).
 - Use `~/Code` for repos and `~/.cache` for large temporary files. `/tmp` is on the root disk, which is small on most boxes.
 - Check space with `df -h / ~ ~/.t3/userdata`. T3 Code data can fill its own volume. Keep large builds in the worktree. Use `cp --reflink=auto` for copies on the same file system.
 - To run Python on another box, send it on stdin: `ssh host 'python3 -' < script.py`. In a shell, a stray `import` line starts a screenshot tool that can block the screen.

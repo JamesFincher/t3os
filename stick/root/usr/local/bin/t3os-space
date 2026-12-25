@@ -45,6 +45,8 @@ AGENTS = {"claude", "codex"}  # never stopped by a sweep
 MAIN_PORT = 5999  # the main screen, :99
 HOME = os.path.expanduser("~")
 MAX = 40
+_SPACE_PROCS: dict[int, list[subprocess.Popen]] = {}
+_PROCS_LOCK = threading.Lock()
 
 
 def display(n: int) -> str:
@@ -55,13 +57,111 @@ def port(n: int) -> int:
     return 5910 + n
 
 
-def in_space(n: int, *argv: str, cwd: str | None = None, unit: str | None = None) -> None:
-    """Starts argv on space n's display, inside its slice."""
-    # By default systemd replaces ${VAR} in argv before the program sees it.
-    subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no",
-                    f"--slice=t3os-space-{n}.slice", "-E", f"DISPLAY={display(n)}",
-                    *([f"--working-directory={cwd}"] if cwd else []), *([f"--unit={unit}"] if unit else []),
-                    "--", *argv], check=True)
+def web_port(n: int) -> int:
+    return 6010 + n
+
+
+def has_systemd_user() -> bool:
+    return os.path.isdir(f"/run/user/{os.getuid()}/systemd") and bool(shutil.which("systemd-run"))
+
+
+def is_daytona() -> bool:
+    return os.environ.get("T3OS_DAYTONA") == "1" or os.path.isfile("/etc/t3os/daytona")
+
+
+def has_novnc() -> bool:
+    # Only expose websockify/noVNC on Daytona or non-systemd sandboxes, never on bare-metal LAN.
+    return (is_daytona() or not has_systemd_user()) and bool(shutil.which("websockify")) and os.path.exists("/usr/share/novnc")
+
+
+def _record_space_pid(n: int, pid: int) -> None:
+    try:
+        _, started = stat(pid)
+    except OSError:
+        return
+    pids_dir = f"{DIR}/pids"
+    os.makedirs(pids_dir, mode=0o700, exist_ok=True)
+    with open(f"{pids_dir}/{n}.pids", "a") as f:
+        f.write(f"{pid} {started}\n")
+
+
+def _kill_recorded_pgid(pid: int, started: str, sig: int) -> bool:
+    """Signals process group `pid` only if `pid` still belongs to us with start time `started`."""
+    try:
+        if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+            return False
+        if stat(pid)[1] != started or os.getpgid(pid) != pid:
+            return False
+        os.killpg(pid, sig)
+        return True
+    except OSError:
+        return False
+
+
+def in_space(n: int, *argv: str, cwd: str | None = None, unit: str | None = None) -> str | None:
+    """Starts argv on space n's display, inside its slice (or process group without systemd)."""
+    if has_systemd_user():
+        # By default systemd replaces ${VAR} in argv before the program sees it.
+        subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no",
+                        f"--slice=t3os-space-{n}.slice", "-E", f"DISPLAY={display(n)}",
+                        *([f"--working-directory={cwd}"] if cwd else []), *([f"--unit={unit}"] if unit else []),
+                        "--", *argv], check=True)
+        return None
+    logs_dir = f"{DIR}/logs"
+    os.makedirs(logs_dir, mode=0o700, exist_ok=True)
+    raw_name = os.path.basename(unit or f"space-{n}-{os.path.basename(argv[0])}")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name) or f"space-{n}"
+    log_path = f"{logs_dir}/{safe_name}.log"
+    with open(log_path, "ab") as log_file:
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env={**os.environ, "DISPLAY": display(n)},
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+    with _PROCS_LOCK:
+        _SPACE_PROCS.setdefault(n, []).append(proc)
+        _record_space_pid(n, proc.pid)
+    return log_path
+
+
+def stop_space_procs(n: int) -> None:
+    """Stops processes started by in_space(n) when systemd is absent."""
+    with _PROCS_LOCK:
+        procs = _SPACE_PROCS.pop(n, [])
+    pid_file = f"{DIR}/pids/{n}.pids"
+    extra_entries: list[tuple[int, str]] = []
+    if os.path.exists(pid_file):
+        with contextlib.suppress(OSError):
+            with open(pid_file) as f:
+                for line in f:
+                    parts = line.strip().split()
+                    if len(parts) == 2 and parts[0].isdigit():
+                        extra_entries.append((int(parts[0]), parts[1]))
+            os.remove(pid_file)
+    known = {p.pid for p in procs}
+    for proc in procs:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+    live_extra = [(pid, st) for pid, st in extra_entries
+                  if pid not in known and _kill_recorded_pgid(pid, st, signal.SIGTERM)]
+    if not procs and not live_extra:
+        return
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and (
+        any(p.poll() is None for p in procs)
+        or any(_kill_recorded_pgid(pid, st, 0) for pid, st in live_extra)
+    ):
+        time.sleep(0.05)
+    for proc in procs:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+    for pid, st in live_extra:
+        _kill_recorded_pgid(pid, st, signal.SIGKILL)
 
 
 def des(key: bytes, data: bytes, encrypt: bool) -> bytes:
@@ -159,8 +259,10 @@ def on_display(n: int, key: str = "") -> dict[int, str]:
         except OSError:  # gone, or not readable
             continue
     found = {}
+    with _PROCS_LOCK:
+        infra_pids = {p.pid for p in _SPACE_PROCS.get(n, ())}
     for pid, env in envs.items():
-        if want.isdisjoint(env):
+        if pid in infra_pids or want.isdisjoint(env):
             continue
         try:
             # The space's own X server, window manager, and `launch` apps stop with its slice.
@@ -256,8 +358,12 @@ class Spaces:
         threading.Thread(target=keep_awake, args=(port(n),), daemon=True).start()
         in_space(n, "openbox", "--config-file", "/etc/xdg/t3os/openbox-rc.xml")
         in_space(n, "/usr/local/lib/t3os/panel", "agent")
-        subprocess.run(["tailscale", "serve", "--bg", "--tcp", str(port(n)), f"tcp://localhost:{port(n)}"],
-                       capture_output=True)
+        if has_novnc():
+            in_space(n, "websockify", "--web", "/usr/share/novnc",
+                     str(web_port(n)), f"127.0.0.1:{port(n)}")
+        if shutil.which("tailscale"):
+            subprocess.run(["tailscale", "serve", "--bg", "--tcp", str(port(n)), f"tcp://localhost:{port(n)}"],
+                           capture_output=True)
         if re.fullmatch(r"[A-Za-z0-9-]{1,64}", key):
             self.keys[n] = key
             os.makedirs(BY_KEY, mode=0o700, exist_ok=True)
@@ -273,8 +379,12 @@ class Spaces:
             os.remove(f"{BY_KEY}/{key}")
         # Before the X server and before n is free, so a new space never gets them.
         sweep(n, key)
-        subprocess.run(["systemctl", "--user", "stop", f"t3os-space-{n}.slice"], capture_output=True)
-        subprocess.run(["tailscale", "serve", f"--tcp={port(n)}", "off"], capture_output=True)
+        if has_systemd_user():
+            subprocess.run(["systemctl", "--user", "stop", f"t3os-space-{n}.slice"], capture_output=True)
+        else:
+            stop_space_procs(n)
+        if shutil.which("tailscale"):
+            subprocess.run(["tailscale", "serve", f"--tcp={port(n)}", "off"], capture_output=True)
         shutil.rmtree(f"{HOME}/.cache/t3os/spaces/{n}", ignore_errors=True)
         if os.path.exists(f"/tmp/.X11-unix/X{100 + n}"):
             os.remove(f"/tmp/.X11-unix/X{100 + n}")
@@ -296,10 +406,11 @@ class Session(socketserver.StreamRequestHandler):
                 try:
                     if req["op"] == "create" and n is None:
                         n = SPACES.create(req.get("label", "agent"), req.get("key", ""))
-                        reply = {"n": n, "display": display(n), "port": port(n)}
+                        reply = {"n": n, "display": display(n), "port": port(n),
+                                 **({"web_port": web_port(n)} if has_novnc() else {})}
                     elif req["op"] == "run" and n is not None:
-                        in_space(n, *req["argv"], cwd=req.get("cwd"), unit=req.get("unit"))
-                        reply = {"ok": True}
+                        log_path = in_space(n, *req["argv"], cwd=req.get("cwd"), unit=req.get("unit"))
+                        reply = {"ok": True, **({"log": log_path} if log_path else {})}
                     elif req["op"] == "list":
                         reply = {"spaces": {str(k): v for k, v in sorted(SPACES.live.items())}}
                     else:
@@ -326,7 +437,17 @@ def daemon() -> None:
         if old:  # a power cut can leave an empty file
             sweep(int(old[1]), os.path.basename(path))
         os.remove(path)
-    subprocess.run(["systemctl", "--user", "stop", "t3os-space-*.slice"], capture_output=True)
+    if has_systemd_user():
+        subprocess.run(["systemctl", "--user", "stop", "t3os-space-*.slice"], capture_output=True)
+    else:
+        for pid_path in glob.glob(f"{DIR}/pids/*.pids"):
+            m = re.fullmatch(r"(\d+)\.pids", os.path.basename(pid_path))
+            if m:
+                old_n = int(m[1])
+                stop_space_procs(old_n)
+                if os.path.exists(f"/tmp/.X11-unix/X{100 + old_n}"):
+                    with contextlib.suppress(OSError):
+                        os.remove(f"/tmp/.X11-unix/X{100 + old_n}")
     shutil.rmtree(f"{HOME}/.cache/t3os/spaces", ignore_errors=True)  # their Chrome profiles
     if os.path.exists(SOCK):
         os.remove(SOCK)

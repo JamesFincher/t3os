@@ -136,8 +136,11 @@ def display() -> str:
             # connection deletes what is left of it; make a new one.
             drop()
         if "display" not in space:
-            with open(f"/proc/{os.getppid()}/comm") as f:
-                agent = f.read().strip()
+            try:
+                with open(f"/proc/{os.getppid()}/comm") as f:
+                    agent = f.read().strip()
+            except OSError:
+                agent = "agent"
             space.update(daemon({"op": "create", "key": session["key"],
                                  "label": f"{agent.capitalize()} · {os.path.basename(os.getcwd())}"}))
             if old:
@@ -170,20 +173,19 @@ def run(*args: str, timeout: float = 30) -> bytes:
     return out.stdout
 
 
-def spawn(args: list[str]) -> str:
+def spawn(args: list[str]) -> tuple[str, str]:
     """Starts a GUI program on this session's screen without waiting for it,
     in the session's working directory. In a space the daemon starts it inside
-    the space's slice as a systemd unit; returns the unit name, or "" when the
-    screen is shared."""
+    the space's slice (or process group without systemd); returns (unit, log)."""
     if SHARED_DISPLAY:
         subprocess.Popen(args, env={**os.environ, "DISPLAY": SHARED_DISPLAY}, start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return ""
+        return "", ""
     display()
     with lock:
         unit = f"t3os-space-{space['n']}-{uuid.uuid4().hex[:8]}.service"
-        daemon({"op": "run", "argv": args, "cwd": os.getcwd(), "unit": unit})
-    return unit
+        reply = daemon({"op": "run", "argv": args, "cwd": os.getcwd(), "unit": unit})
+    return unit, str(reply.get("log") or "")
 
 
 def xprop(d: str, *args: str) -> str | None:
@@ -256,9 +258,11 @@ def screen_info() -> str:
     if probe.returncode:
         raise RuntimeError(f"Cannot connect to private screen {d}.")
     shell = f'Run `echo "$DISPLAY"` in the next shell. If it differs, prefix GUI commands with DISPLAY={d}.'
+    web = (f" Browser noVNC: port {s['web_port']} (/vnc.html?autoconnect=true&resize=scale; "
+           f"main desktop is port 6080)." if s.get("web_port") else "")
     return told(f"Private screen: space {s['n']}, DISPLAY={d}. {shell} To watch: vnc://{host}:{s['port']} "
                 f"on the tailnet (without one, SSH tunnel to port {s['port']}), or t3os on the "
-                f"main screen. The screen stops when this session ends.")
+                f"main screen.{web} The screen stops when this session ends.")
 
 
 @tool
@@ -352,8 +356,12 @@ def launch(command: str) -> str:
     "pnpm dev:desktop". It runs in a login shell in your working directory.
     This tool does not wait for it. On a private screen, output goes to the
     journal. The reply then names the unit."""
-    unit = spawn(["bash", "-lc", command])
-    return told(f"started. Read output with: journalctl --user -u {unit}" if unit else "started")
+    unit, log_path = spawn(["bash", "-lc", command])
+    if not unit:
+        return told("started")
+    if log_path:
+        return told(f"started. Read output with: cat {log_path}")
+    return told(f"started. Read output with: journalctl --user -u {unit}")
 
 
 @tool

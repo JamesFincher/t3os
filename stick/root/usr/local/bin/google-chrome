@@ -4,4 +4,11 @@ case " $*" in
   *" --headless"* | *" --window-"* | *" --start-"* | *" --kiosk"*) ;;
   *) [ -z "$DISPLAY" ] || set -- --start-maximized "$@" ;;
 esac
+# In Daytona containers where kernel user namespaces are restricted, fall back cleanly.
+if [ "${T3OS_DAYTONA:-}" = 1 ] || [ -f /etc/t3os/daytona ]; then
+  case " $*" in
+    *" --no-sandbox"*) ;;
+    *) unshare -Ur true >/dev/null 2>&1 || set -- --no-sandbox "$@" ;;
+  esac
+fi
 exec /usr/bin/google-chrome-stable "$@"

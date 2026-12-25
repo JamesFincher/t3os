@@ -95,7 +95,7 @@ and the settings that agents need. It is not a new Linux distribution.
 - A Claude or ChatGPT account, or an API key
 - Optional: [Tailscale](https://tailscale.com), to reach the PC from anywhere
 
-No spare PC yet? [Try it in a virtual machine](docs/setup-by-hand.md#try-it-in-a-virtual-machine).
+No spare PC yet? [Run it persistently in Daytona](docs/daytona.md) or [try it in a virtual machine](docs/setup-by-hand.md#try-it-in-a-virtual-machine).
 
 ## Status and limits
 
